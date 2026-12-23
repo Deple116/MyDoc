@@ -1,0 +1,171 @@
+// ==============================================
+// FlClash v0.8.92 (Mihomo Core) 预处理脚本 - Dialer-Proxy 适配版
+// ==============================================
+
+const StaticNodes = [
+  {
+    name: "🇺🇸 US-El Segundo-静态IP", 
+    server: "2",     
+    port: ,                
+    type: "",            
+    username: "f",      
+    password: "e",  
+    udp: true
+  }
+];
+
+const RulesConfig = {
+  staticIpProviders: [
+    { name: "Disney", url: "https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/Disney/Disney.yaml" },
+    { name: "Netflix", url: "https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/Netflix/Netflix.yaml" },
+    { name: "TikTok", url: "https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/TikTok/TikTok.yaml" },
+    { name: "OpenAI", url: "https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/OpenAI/OpenAI.yaml" },
+    { name: "Gemini", url: "https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/Gemini/Gemini.yaml" },
+    { name: "Claude", url: "https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/Claude/Claude.yaml" }
+  ],
+  staticIpDomains: [
+    "DOMAIN-SUFFIX,shopee.sg",
+    "DOMAIN-SUFFIX,antigravity.google",
+    "DOMAIN-SUFFIX,gemini.google.com",
+    "DOMAIN-SUFFIX,ai.google.dev",
+    "DOMAIN-SUFFIX,aistudio.google.com",
+    "DOMAIN-SUFFIX,googleapis.com",
+    "DOMAIN-SUFFIX,googleusercontent.com"
+  ],
+  directProviders: [
+    { name: "ChinaMax", url: "https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/ChinaMax/ChinaMax.yaml" }
+  ],
+  directDomains: [
+    "DOMAIN-SUFFIX,istoreos.lan", 
+    "DOMAIN-SUFFIX,baidu.com", 
+    "DOMAIN-SUFFIX,taobao.com", 
+    "DOMAIN-SUFFIX,qq.com", 
+    "DOMAIN-SUFFIX,aliyun.com", 
+    "DOMAIN-KEYWORD,thunder"
+  ],
+  jumpDomains: [
+    "DOMAIN-SUFFIX,tvb.com", 
+    "DOMAIN-SUFFIX,mytvsuper.com", 
+    "DOMAIN-SUFFIX,viu.com", 
+    "DOMAIN-SUFFIX,speedtest.net", 
+    "DOMAIN-SUFFIX,fast.com"
+  ]
+};
+
+const JumpNodeRegex = /香港|HK|Hong Kong|🇭🇰/i; 
+const ExcludeRegex = /官网|流量|过期|到期|重置|优选|群|TG|Static|静态|直连/i; 
+
+const JumpGroupName = "🇭🇰 HK-自动优选跳板"; 
+const SelectorGroupName = "🛡️ 静态IP切换控制"; 
+
+// ==============================================
+// 主入口逻辑
+// ==============================================
+function main(config) {
+  if (!config.proxies) config.proxies = [];
+  if (!config['proxy-groups']) config['proxy-groups'] = [];
+  if (!config.rules) config.rules = [];
+  if (!config['rule-providers']) config['rule-providers'] = {};
+  
+  const newRules = [];  
+  const relayNodeNames = []; 
+  const directNodeNames = []; 
+
+  const addProvider = (provider) => {
+    config['rule-providers'][provider.name] = {
+      type: "http", 
+      behavior: "classical", 
+      format: "yaml", 
+      url: provider.url, 
+      path: `./ruleset/${provider.name}.yaml`, 
+      interval: 86400
+    };
+  };
+
+  RulesConfig.directProviders.forEach(p => {
+    addProvider(p);
+    newRules.push(`RULE-SET,${p.name},DIRECT`);
+  });
+  RulesConfig.directDomains.forEach(d => newRules.push(`${d},DIRECT`));
+  RulesConfig.jumpDomains.forEach(d => newRules.push(`${d},${JumpGroupName}`));
+
+  // 🛡️ 核心修复：不再生成 relay 策略组，改为生成带有 dialer-proxy 属性的节点
+  StaticNodes.forEach((node, index) => {
+    const directName = `🎯 直连静态: ${node.name} (${index + 1})`;
+    const relayName = `🔗 链式中转 -> ${node.name} (${index + 1})`;
+    
+    // 1. 插入直连节点 (常规代理)
+    config.proxies.unshift({
+      name: directName,
+      type: node.type,
+      server: node.server,
+      port: node.port,
+      username: node.username,
+      password: node.password,
+      udp: node.udp || true,
+      "skip-cert-verify": true
+    });
+    directNodeNames.push(directName);
+
+    // 2. 插入链式中转节点 (利用 dialer-proxy 指向跳板组)
+    config.proxies.unshift({
+      name: relayName,
+      type: node.type,
+      server: node.server,
+      port: node.port,
+      username: node.username,
+      password: node.password,
+      udp: node.udp || true,
+      "skip-cert-verify": true,
+      "dialer-proxy": JumpGroupName // ⚠️ 此处为最新内核链式代理规范
+    });
+    relayNodeNames.push(relayName); 
+  });
+
+  const jumpCandidates = config.proxies
+    .filter(p => p.name && JumpNodeRegex.test(p.name) && !ExcludeRegex.test(p.name))
+    .map(p => p.name);
+
+  const isJumpGroupValid = jumpCandidates.length >= 2;
+  config['proxy-groups'].unshift({
+    name: JumpGroupName,
+    type: isJumpGroupValid ? "url-test" : "select",
+    url: isJumpGroupValid ? "http://www.gstatic.com/generate_204" : undefined,
+    interval: isJumpGroupValid ? 300 : undefined,
+    tolerance: isJumpGroupValid ? 50 : undefined,
+    lazy: true, 
+    proxies: jumpCandidates.length > 0 ? jumpCandidates : ["DIRECT"]
+  });
+
+  // 3. 将新生成的链式节点和直连节点放入静态IP切换控制组
+  config['proxy-groups'].unshift({
+    name: SelectorGroupName,
+    type: "select", 
+    proxies: [...relayNodeNames, ...directNodeNames]
+  });
+
+  const mainGroups = config['proxy-groups'].filter(g => 
+    g.type === 'select' && 
+    g.name !== SelectorGroupName && 
+    g.name !== JumpGroupName &&
+    g.proxies && g.proxies.length > 0
+  );
+  
+  if (mainGroups.length > 0) {
+    if (!mainGroups[0].proxies.includes(SelectorGroupName)) {
+      mainGroups[0].proxies.unshift(SelectorGroupName);
+    }
+  }
+
+  RulesConfig.staticIpProviders.forEach(p => {
+    addProvider(p);
+    newRules.push(`RULE-SET,${p.name},${SelectorGroupName}`);
+  });
+  RulesConfig.staticIpDomains.forEach(d => newRules.push(`${d},${SelectorGroupName}`));
+
+  for (let i = newRules.length - 1; i >= 0; i--) {
+    config.rules.unshift(newRules[i]);
+  }
+
+  return config;
+}
